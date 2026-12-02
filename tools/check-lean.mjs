@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // THE CHECKER. Nothing else can mark a lemma checked or refuted.
 //
-//   node tools/check-lean.mjs <lean file> <statement file> [check|refute]
+//   node tools/check-lean.mjs <lean file> <statement file> [check|refute|reduce]
 //
 // Exit 0 ONLY when all of these hold, each read from the compiled result:
 //   1. the file builds in the pinned environment (lean/lean-toolchain, lean/lake-manifest.json);
@@ -11,6 +11,15 @@
 //   4. the theorem is a proof of the recorded statement (of its negation for `refute`), where the
 //      statement is read against the pinned library and the definitions root (PEqualNP.Defs)
 //      and nothing else of this project, whatever the file imports.
+//   For `reduce` (the decomposition door, ships dark): the theorem is T1 → ... → Tk → S with
+//   2 ≤ k ≤ 4 non-dependent arrows, S structurally the recorded statement, each Ti a closed
+//   proposition of the statement environment, distinct, not S, not False, and the file declares
+//   nothing but the theorem. The verifier prints one `CHILD <i> <text>` line per child (Lean's own
+//   printing, checked to read back to the same term); they are carried out unchanged.
+//   A child with a string or name literal, a text type (String, Char, Lean.Name, ...) among its
+//   constants, a constant of Lean's meta namespaces (Lean, Std.Format, IO, ...) under it, a
+//   metadata node, or more than 2000 printed characters is refused (reduce-child); one that contains
+//   S as a subterm or that `decide` evaluates to false is refused (reduce-waste).
 // On acceptance it prints, before the last line, one line recorded with the result:
 //   MANIFEST {"rests_on":[{"module","sha256"}...],"defs":[{"module","sha256"}...]}
 // the source hash of every project module the theorem rests on and of every module of the
@@ -35,12 +44,13 @@
 // inside an isolated environment.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { counterRose, diedOfMemory, oomKills } from './check-lean-memory.mjs';
 
-export const CHECKER_VERSION = 'check-lean 3';   // 2026-11-22: stricter (one name, one meaning; fixed inputs; faults told apart from rejections)
+export const CHECKER_VERSION = 'check-lean 4';   // 2026-11-24: kind reduce (decomposition door, dark), with the text and waste screens on its children
 const DEFS_ROOT = 'PEqualNP.Defs';
 const CHECKER_LEAN_DIR = join(dirname(dirname(fileURLToPath(import.meta.url))), 'lean');
 const LEAN_DIR = process.env.PEQUALNP_REPO_ROOT ? join(process.env.PEQUALNP_REPO_ROOT, 'lean') : CHECKER_LEAN_DIR;
@@ -60,14 +70,18 @@ const writeAll = (fd, text) => {
 };
 const out = (line) => writeAll(1, `${line}\n`);
 const fault = (msg) => { writeAll(2, `CHECKER FAULT: ${msg}\n`); process.exit(3); };
+// Progress, one fixed line per stage on stderr (our words only, never the file's), so a run that
+// stops making progress shows where it stood (2026-11-24: eleven runs hung in this step).
+const T0 = Date.now();
+const stage = (name) => writeAll(2, `checker stage: ${name} t=${Math.round((Date.now() - T0) / 1000)}s\n`);
 const reject = (cls, msg) => { out(`REJECTED (${cls}): ${msg}`); process.exit(1); };
 // Anything this script did not foresee is a fault of the checker, never a verdict on the proof.
 process.on('uncaughtException', (e) => fault(`the checker stopped on an error of its own: ${e?.message ?? e}`));
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 const [file, statement, kind = 'check'] = process.argv.slice(2);
-if (!file || !statement) fault('usage: node tools/check-lean.mjs <lean file> <statement file> [check|refute]');
-if (kind !== 'check' && kind !== 'refute') fault(`kind must be check or refute, got "${kind}"`);
+if (!file || !statement) fault('usage: node tools/check-lean.mjs <lean file> <statement file> [check|refute|reduce]');
+if (kind !== 'check' && kind !== 'refute' && kind !== 'reduce') fault(`kind must be check, refute or reduce, got "${kind}"`);
 if (!existsSync(file)) fault(`the lemma file ${file} does not exist`);
 if (!existsSync(statement)) fault(`the statement file ${statement} does not exist`);
 // The recorded statement, as it is now. Nothing that runs later can change what is judged.
@@ -86,24 +100,66 @@ const module = rel.slice(0, -'.lean'.length).split(sep).join('.');
 
 // The judged tree builds with the configuration its commit holds, and no other.
 const TREE = dirname(LEAN_DIR);
+const GIT_TIMEOUT_MS = 60000;
+// ---- configFault: BEGIN. The suite (check-lean-config.test.mjs) reads this block as text and runs it with
+// spawnSync, lstatSync, join, TREE, LEAN_DIR and GIT_TIMEOUT_MS; it uses nothing else of this file.
+// The check reads HEAD and the three files themselves, never git's index: an index whose stat data is stale (the
+// workflow's chmod -R of the whole tree changes every ctime) made `git diff` refresh it, past the timeout, and a
+// timed-out call was reported as a changed configuration (30 Nov, about 109 runs).
+// configFault() is null, or { silent: true, msg } when git did not answer (nothing is known of the files), or
+// { silent: false, msg } when the files are not the committed ones. Both are faults; neither is ever a pass.
 const CONFIG = ['lean/lakefile.toml', 'lean/lake-manifest.json', 'lean/lean-toolchain'];
-const git = (args) => spawnSync('git', ['-C', TREE, ...args], { encoding: 'utf8', timeout: 60000 });
-const configFault = () => {
-  if (existsSync(join(LEAN_DIR, 'lakefile.lean'))) return 'lean/lakefile.lean exists; the project is configured by lean/lakefile.toml alone';
-  const tracked = git(['ls-files', '--error-unmatch', '--', ...CONFIG]);
-  if (tracked.error || tracked.status !== 0) return `not every one of ${CONFIG.join(', ')} is a committed file of this tree`;
-  const same = git(['diff', '--quiet', 'HEAD', '--', ...CONFIG]);
-  if (same.error || same.status !== 0) return `${CONFIG.join(', ')} are not what this tree's commit holds`;
+const git = (args) => spawnSync('git', ['-C', TREE, '--literal-pathspecs', ...args], { encoding: 'utf8', timeout: GIT_TIMEOUT_MS });
+const gitSilence = (r) => {
+  if (r.error?.code === 'ETIMEDOUT') return `git did not answer within ${GIT_TIMEOUT_MS / 1000} s while reading the build configuration`;
+  if (r.error) return `git could not run while reading the build configuration (${r.error.code ?? r.error.message})`;
+  if (r.status === null) return `git was stopped (${r.signal}) while reading the build configuration`;
   return null;
 };
+const configFault = () => {
+  // Any entry named lakefile.lean, a dangling link included.
+  let extra = null; try { extra = lstatSync(join(LEAN_DIR, 'lakefile.lean')); } catch (e) { if (e.code !== 'ENOENT') extra = e; }
+  if (extra) return { silent: false, msg: 'lean/lakefile.lean exists; the project is configured by lean/lakefile.toml alone' };
+  // What HEAD holds: one regular-file entry (100644 or 100755) per path, read from the commit's trees.
+  const listed = git(['ls-tree', '-z', 'HEAD', '--', ...CONFIG]);
+  const s1 = gitSilence(listed); if (s1) return { silent: true, msg: s1 };
+  if (listed.status !== 0) return { silent: false, msg: `this tree's commit (HEAD) could not be read` };
+  const head = new Map();
+  for (const rec of listed.stdout.split('\0').filter(Boolean)) {
+    const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t(.*)$/s.exec(rec);
+    if (!m) return { silent: false, msg: `this tree's commit (HEAD) could not be read` };
+    head.set(m[4], { mode: m[1], type: m[2], oid: m[3] });
+  }
+  for (const f of CONFIG) {
+    const h = head.get(f);
+    if (!h || h.type !== 'blob' || (h.mode !== '100644' && h.mode !== '100755')) return { silent: false, msg: `not every one of ${CONFIG.join(', ')} is a committed file of this tree (${f})` };
+    let st; try { st = lstatSync(join(TREE, f)); } catch { return { silent: false, msg: `${f} is missing` }; }
+    if (!st.isFile()) return { silent: false, msg: `${f} is not a regular file` };
+    // Stricter than git's own test (owner bit only): a 100644 file has no execute bit at all.
+    if (h.mode === '100755' ? (st.mode & 0o100) === 0 : (st.mode & 0o111) !== 0) return { silent: false, msg: `the execute bit of ${f} is not what this tree's commit holds` };
+  }
+  // The bytes, both as they are on disk (no filter) and as git would clean them (the file's attributes): each must be
+  // the committed blob. Where the two disagree, the file is refused (the stricter answer).
+  for (const filters of [['--no-filters'], []]) {
+    const hashed = git(['hash-object', ...filters, '--', ...CONFIG]);
+    const s2 = gitSilence(hashed); if (s2) return { silent: true, msg: s2 };
+    const got = hashed.status === 0 ? hashed.stdout.split('\n').filter(Boolean) : [];
+    if (got.length !== CONFIG.length || CONFIG.some((f, i) => got[i] !== head.get(f).oid)) return { silent: false, msg: `${CONFIG.join(', ')} are not what this tree's commit holds` };
+  }
+  return null;
+};
+const configFaultText = (c) => (c.silent ? `${c.msg}; nothing was judged`
+  : `the build configuration of the judged tree (${TREE}) is not the committed one: ${c.msg}. Restore it, then run again.`);
+// ---- configFault: END
 const configNow = configFault();
-if (configNow) fault(`the build configuration of the judged tree (${TREE}) is not the committed one: ${configNow}. Restore it, then run again.`);
+if (configNow) fault(configFaultText(configNow));
 
 // The pinned library must already be there, prebuilt. The checker never compiles it.
 if (!existsSync(join(LEAN_DIR, '.lake', 'packages', 'mathlib', '.lake', 'build', 'lib', 'lean', 'Mathlib.olean'))) {
   fault('the prebuilt Mathlib cache is missing. Run `lake exe cache get` in lean/ (RUNBOOK.md, section 2).');
 }
 
+stage('started');
 // One build at a time in this directory.
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 for (;;) {
@@ -113,6 +169,7 @@ for (;;) {
     if (age > LOCK_STALE_MS) { try { rmdirSync(LOCK); } catch { /* another run took it */ } } else sleep(500);
   }
 }
+stage('build lock taken');
 const unlock = () => { try { rmdirSync(LOCK); } catch { /* already gone */ } };
 process.on('exit', unlock);
 for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => process.exit(3));
@@ -138,6 +195,7 @@ const lakeNow = (args) => spawnSync(SHIM, args, opts(LEAN_DIR, { ...lakeEnv, PEQ
 const tail = (r, n = 30) => (r.stdout + r.stderr).trim().split('\n').slice(-n).join('\n');
 
 // The verifier is part of the checker: built from this repository, by the pinned toolchain.
+stage('building the verifier');
 const exe = lakeIn(CHECKER_LEAN_DIR, ['build', 'checklemma']);
 if (exe.error || exe.status !== 0) fault(`the verifier did not build.\n${exe.error?.message ?? tail(exe)}`);
 // The verifier that judges is the one that was just built: the same bytes before the judged
@@ -146,20 +204,34 @@ const VERIFIER = join(CHECKER_LEAN_DIR, '.lake', 'build', 'bin', 'checklemma');
 const verifierHash = sha256(readFileSync(VERIFIER));
 
 // 1. The file builds in the pinned environment, and so does the definitions root.
+stage('building the file and the definitions root');
+const killsBefore = oomKills();
 const build = lake(['build', `+${module}`, `+${DEFS_ROOT}`]);
 if (build.error) fault(`the build could not run: ${build.error.message}`);
 if (build.status !== 0) {
   // "Does not compile" is a verdict on the file only when Lean reported an error in a project
   // source file. A build that failed any other way is a fault, and says nothing of the proof.
   const inSource = new RegExp(`^error: (\\./)?(${LIBRARIES.join('|')})[/A-Za-z0-9_]*\\.lean:`, 'm');
-  if (build.status === null || !inSource.test(build.stdout + build.stderr)) fault(`the build failed for a reason that is not an error in a project file.\n${tail(build)}`);
+  // A build killed at the memory limit is a MEMORY ending (exit 137, as the workflow's own memory
+  // watch): the intake sends 137 to a larger runner. An error in a project file stays does-not-compile
+  // unless the KERNEL counter rose (printed text never overrides it: the file controls its own output).
+  const killsAfter = oomKills();
+  const all = build.stdout + build.stderr;
+  const memory = () => {
+    writeAll(2, `CHECKER MEMORY: the build was killed for memory (out of memory at the checker's limit); this says nothing of the proof.\n${tail(build)}\n`);
+    process.exit(137);
+  };
+  const projectError = build.status !== null && inSource.test(all);
+  if (projectError ? counterRose(killsBefore, killsAfter) : diedOfMemory({ output: all, killsBefore, killsAfter })) memory();
+  if (!projectError) fault(`the build failed for a reason that is not an error in a project file.\n${tail(build)}`);
   out(tail(build));
   reject('does-not-compile', `${module} does not build in the pinned environment`);
 }
 const fixedFault = () => {
   if (sha256(readFileSync(VERIFIER)) !== verifierHash) return 'the verifier binary changed while the judged files were built';
   const c = configFault();
-  return c ? `the build configuration of the judged tree changed while the checker ran: ${c}` : null;
+  if (!c) return null;
+  return c.silent ? c.msg : `the build configuration of the judged tree changed while the checker ran: ${c.msg}`;
 };
 const moved = fixedFault();
 if (moved) fault(`${moved}. Nothing was judged.`);
@@ -171,6 +243,7 @@ const PRIVATE = mkdtempSync(join(tmpdir(), 'pequalnp-check-'));
 process.on('exit', () => { try { rmSync(PRIVATE, { recursive: true, force: true }); } catch { /* gone */ } });
 const statementCopy = join(PRIVATE, 'statement.lean');
 writeFileSync(statementCopy, statementBytes, { mode: 0o400 });
+stage('verifier reading the built file');
 const verify = lakeNow(['env', VERIFIER, module, statementCopy, kind]);
 if (verify.error) fault(`the verifier could not run: ${verify.error.message}`);
 if (!readFileSync(statementCopy).equals(statementBytes)) fault('the private copy of the statement changed while the verifier ran. Nothing was judged.');
